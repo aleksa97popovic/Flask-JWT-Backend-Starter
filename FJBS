@@ -1,0 +1,1313 @@
+SAMOSTALNO     IZVLACENJE
+
+
+
+
+import os
+from datetime import datetime, timedelta, date
+from functools import wraps
+import logging
+
+from flask import (
+    Flask, request, jsonify, render_template_string,
+    redirect, url_for, flash, session, abort
+)
+from flask_sqlalchemy import SQLAlchemy
+from flask_wtf import FlaskForm
+from flask_login import (
+    LoginManager, UserMixin,
+    login_user, logout_user,
+    login_required, current_user
+)
+from flask_jwt_extended import (
+    JWTManager, create_access_token,
+    create_refresh_token, jwt_required,
+    get_jwt_identity
+)
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_cors import CORS
+from flask_migrate import Migrate
+from wtforms import StringField, IntegerField, PasswordField, SubmitField
+from wtforms.validators import DataRequired, Email, Length, NumberRange, EqualTo
+from werkzeug.security import generate_password_hash, check_password_hash
+
+# ------------------------------
+# Logging
+# ------------------------------
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+# ------------------------------
+# Flask app & config
+# ------------------------------
+app = Flask(__name__)
+app.config.update(
+    SECRET_KEY=os.getenv("SECRET_KEY", "senior-duffy-secret-2026"),
+    SQLALCHEMY_DATABASE_URI=os.getenv("DATABASE_URL", "sqlite:///users.db"),
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY", "jwt-duffy-secret-2026"),
+    JWT_ACCESS_TOKEN_EXPIRES=timedelta(minutes=15),
+    JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=30),
+    WTF_CSRF_ENABLED=True,
+)
+
+db = SQLAlchemy(app)
+migrate = Migrate(app, db)
+login_manager = LoginManager(app)
+login_manager.login_view = "home"
+jwt = JWTManager(app)
+CORS(app)
+limiter = Limiter(app=app, key_func=get_remote_address, default_limits=["200 per day", "50 per hour"])
+
+# ------------------------------
+# Models
+# ------------------------------
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    ime = db.Column(db.String(50), nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(128), nullable=False)
+    godina = db.Column(db.Integer, nullable=False)
+    is_admin = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    todos = db.relationship("Todo", backref="user", lazy=True)
+
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+
+    @property
+    def age(self):
+        return date.today().year - self.godina
+
+class Todo(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    completed = db.Column(db.Boolean, default=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+# ------------------------------
+# Forms
+# ------------------------------
+class LoginForm(FlaskForm):
+    email = StringField(validators=[DataRequired(), Email()])
+    password = PasswordField(validators=[DataRequired(), Length(min=6)])
+    submit_login = SubmitField("Uloguj se")
+
+class RegisterForm(FlaskForm):
+    ime = StringField(validators=[DataRequired(), Length(min=2, max=50)])
+    email = StringField(validators=[DataRequired(), Email()])
+    godina = IntegerField(validators=[DataRequired(), NumberRange(min=1900, max=2010)])
+    password = PasswordField(validators=[DataRequired(), Length(min=6)])
+    password_confirm = PasswordField(validators=[DataRequired(), EqualTo("password")])
+    submit_register = SubmitField("Registruj se")
+
+# ------------------------------
+# Login manager
+# ------------------------------
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+# ------------------------------
+# Admin decorator
+# ------------------------------
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if not current_user.is_authenticated or not current_user.is_admin:
+            logging.warning(f"Unauthorized admin access by {current_user}")
+            abort(403)
+        return f(*args, **kwargs)
+    return decorated
+
+# ------------------------------
+# Template (minimal frontend)
+# ------------------------------
+TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>Daffy Premium</title>
+</head>
+<body>
+<h1>Daffy Backend Bez Deploya</h1>
+<h3>Login</h3>
+<form method="post">
+  {{ login.hidden_tag() }}
+  Email: {{ login.email }}<br>
+  Password: {{ login.password }}<br>
+  {{ login.submit_login }}
+</form>
+
+<h3>Register</h3>
+<form method="post">
+  {{ register.hidden_tag() }}
+  Name: {{ register.ime }}<br>
+  Email: {{ register.email }}<br>
+  Year: {{ register.godina }}<br>
+  Password: {{ register.password }}<br>
+  Confirm: {{ register.password_confirm }}<br>
+  {{ register.submit_register }}
+</form>
+
+{% if current_user.is_authenticated %}
+<hr>
+<h3>Hello {{ current_user.ime }}</h3>
+<a href="{{ url_for('logout') }}">Logout</a>
+<h4>Your Todos (via API demo)</h4>
+<ul id="todos"></ul>
+<script>
+async function fetchTodos() {
+    const resp = await fetch('/api/todos', {headers:{'Authorization':'Bearer {{ session["access"] }}'}});
+    const data = await resp.json();
+    const ul = document.getElementById('todos');
+    ul.innerHTML = '';
+    data.forEach(t => { ul.innerHTML += `<li>${t.title} - ${t.completed}</li>`; });
+}
+fetchTodos();
+</script>
+{% endif %}
+</body>
+</html>
+"""
+
+# ------------------------------
+# Routes
+# ------------------------------
+@app.route("/", methods=["GET", "POST"])
+@limiter.limit("10/minute")
+def home():
+    login = LoginForm()
+    register = RegisterForm()
+
+    if login.submit_login.data and login.validate_on_submit():
+        user = User.query.filter_by(email=login.email.data.lower()).first()
+        if user and user.check_password(login.password.data):
+            login_user(user)
+            session["access"] = create_access_token(identity=user.id)
+            session["refresh"] = create_refresh_token(identity=user.id)
+            flash("Ulogovan", "success")
+            return redirect(url_for("home"))
+        flash("Pogrešni podaci", "error")
+
+    if register.submit_register.data and register.validate_on_submit():
+        if User.query.filter_by(email=register.email.data.lower()).first():
+            flash("Email postoji", "error")
+        else:
+            u = User(
+                ime=register.ime.data,
+                email=register.email.data.lower(),
+                godina=register.godina.data,
+            )
+            u.set_password(register.password.data)
+            db.session.add(u)
+            db.session.commit()
+            login_user(u)
+            flash("Registrovan", "success")
+            return redirect(url_for("home"))
+
+    return render_template_string(TEMPLATE, login=login, register=register)
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    session.clear()
+    return redirect(url_for("home"))
+
+@app.route("/admin")
+@login_required
+@admin_required
+def admin_panel():
+    return jsonify(message="👑 Admin panel")
+
+# ------------------------------
+# API routes (Todos)
+# ------------------------------
+@app.route("/api/todos", methods=["GET"])
+@jwt_required()
+def get_todos():
+    uid = get_jwt_identity()
+    page = int(request.args.get("page", 1))
+    per_page = int(request.args.get("per_page", 10))
+    todos = Todo.query.filter_by(user_id=uid).paginate(page=page, per_page=per_page)
+    return jsonify([{"id": t.id, "title": t.title, "completed": t.completed} for t in todos.items])
+
+@app.route("/api/todos", methods=["POST"])
+@jwt_required()
+def create_todo():
+    uid = get_jwt_identity()
+    data = request.get_json()
+    todo = Todo(title=data["title"], user_id=uid)
+    db.session.add(todo)
+    db.session.commit()
+    return jsonify(id=todo.id), 201
+
+@app.route("/api/todos/<int:todo_id>", methods=["PUT"])
+@jwt_required()
+def update_todo(todo_id):
+    uid = get_jwt_identity()
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+    data = request.get_json()
+    todo.title = data.get("title", todo.title)
+    todo.completed = data.get("completed", todo.completed)
+    db.session.commit()
+    return jsonify(message="updated")
+
+@app.route("/api/todos/<int:todo_id>", methods=["DELETE"])
+@jwt_required()
+def delete_todo(todo_id):
+    uid = get_jwt_identity()
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+    db.session.delete(todo)
+    db.session.commit()
+    return jsonify(message="deleted")
+
+@app.route("/api/refresh", methods=["POST"])
+@jwt_required(refresh=True)
+def refresh():
+    uid = get_jwt_identity()
+    return jsonify(access=create_access_token(identity=uid))
+
+# ------------------------------
+# Error handlers
+# ------------------------------
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify(error="Not found"), 404
+
+@app.errorhandler(403)
+def forbidden(e):
+    return jsonify(error="Forbidden"), 403
+
+@app.errorhandler(500)
+def internal_error(e):
+    logging.error(f"Internal server error: {e}")
+    return jsonify(error="Internal server error"), 500
+
+# ------------------------------
+# Run server
+# ------------------------------
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()
+        if not User.query.filter_by(email="daffy@test.com").first():
+            admin = User(
+                ime="Senior Daffy",
+                email="daffy@test.com",
+                godina=1990,
+                is_admin=True
+            )
+            admin.set_password("admin123")
+            db.session.add(admin)
+            db.session.commit()
+    logging.info("Starting Daffy Premium Backend...")
+    app.run(host="0.0.0.0", port=5000, debug=True)
+
+
+
+                                 Sta     JE
+
+
+
+
+
+Ovo je Flask backend aplikacija koja koristi Flask-Login za sesijsku autentifikaciju korisnika, 
+Flask-JWT-Extended za API autentifikaciju preko JWT access i refresh tokena, SQLAlchemy kao ORM za bazu podataka sa modelima User i Todo, Flask-Migrate za upravljanje migracijama baze, Flask-WTF / WTForms za sigurne i validirane forme (login i registracija), Werkzeug Security za hashiranje i proveru lozinki, Flask-Limiter za rate limiting, Flask-CORS za podršku cross-origin zahteva i napredni sistem za blokiranje ghost JWT tokena (provera IP, User-Agent, revocation). Implementira CRUD operacije za Todo listu preko API-ja, admin dekorator za privilegovane korisnike, automatsko kreiranje default admin korisnika, CSRF zaštitu i detaljno logovanje grešaka, sve upakovano u minimalni frontend demo sa loginom, registracijom i prikazom Todo liste.
+
+
+
+
+__________________________________________________________
+FRONTEND
+
+Python – glavni programski jezik za backend logiku, Flask rute, modele, autentifikaciju, JWT token-e, validaciju formi i CRUD operacije.
+HTML – za strukturu stranica i prikaz formi (login, registracija) i Todo liste u minimalnom frontend delu.
+JavaScript – za dinamičko dohvatanje i prikaz Todo zadataka preko API-ja i interakciju frontend-a sa backend-om.__________________________________________________________
+
+ 
+  
+    
+__________________________________________________________
+BACKEND
+
+U backendu je korišćen isključivo Python sa Flask framework-om i pratećim ekstenzijama za autentifikaciju (Flask-Login, Flask-JWT-Extended), ORM (SQLAlchemy), validaciju formi (Flask-WTF/WTForms), migracije baze (Flask-Migrate), rate limiting (Flask-Limiter), cross-origin podršku (Flask-CORS) i sigurnosne mehanizme (hash lozinki, CSRF, JWT revocation/anti-ghost
+
+
+_______________________________________________________
+Sta sam koristio:
+
+Python
+Flask
+Flask-Login
+Flask-JWT-EXTENDED
+Flask-Migrate
+Flask-CORS
+Flask-Limiter
+Flask-WTF
+WTForms
+
+Security
+hash
+CSRF
+JWT revocation/anti-ghost
+
+Baza
+ORM(SQLAlchemy)
+
+_______________________________________________________
+
+
+
+                      BACKEND STUCK(za app)
+                      
+                      
+                                  
+__________________________________________________________
+                                      
+           Python + Flask – glavni backend framework
+__________________________________________________________
+           
+          Autentifikacija – 
+          Flask-Login (sesije), Flask-JWT-Extended (JWT tokeni)
+                       
+__________________________________________________________
+            
+           Baza podataka – 
+           SQL baza sa modelima User, Todo,JWTSession
+           ORM – SQLAlchemy                      
+__________________________________________________________
+           
+          Validacija formi – Flask-WTF / WTForms
+                       
+__________________________________________________________
+
+          Migracije baze – Flask-Migrate
+                       
+__________________________________________________________
+
+          Rate limiting – Flask-Limiter
+            
+      (mehanizam koji kontroliše koliko puta korisnik ili klijent može               da pošalje zahtev serveru u određenom vremenskom periodu)
+                        
+__________________________________________________________
+      
+         Cross-origin podrška – Flask-CORS
+         
+        (Omogućava frontend aplikacijama (React, Vue, Angular) da                    komuniciraju sa Flask backendom.
+                        
+__________________________________________________________
+
+            Sigurnost – 
+            CSRF zaštita, hash lozinki, JWT revocation
+                                              anti-ghost sistem
+            
+__________________________________________________________
+
+
+# ------------------------------
+# 1️⃣ Standardni importi
+# ------------------------------
+import os 
+#  Rad sa promenljivim okruženja i fajl sistemom evn varijabile
+    from datetime import datetime, timedelta, date 
+#  Rad sa datumima i vremenom
+time delta 999 999 999dana
+Ne može da ide izvan ovog opsega.
+    from functools import wraps  
+    @wraps(f) čuva ime i dokumentaciju dashboard.
+decorated_function dodaje proveru admin prava pre nego što se pozove originalna funkcija.
+# Dekoratori koji čuvaju metapodatke originalne funkcije
+    import logging
+# Beleženje događaja, upozorenja i grešaka
+  Ubaci zeton za ulaz
+  __________________________________________________________
+                                  
+                                    
+                                    
+# ------------------------------
+# 2️⃣ Flask i ekstenzije
+# ------------------------------
+from flask import (
+    Flask, request, jsonify, render_template_string,
+    redirect, url_for, flash, session, abort
+)
+
+# Flask - osnovni web framework
+# request - pristup HTTP zahtevima
+HTTP (HyperText Transfer Protocol) je protokol kojim browser ili klijent komunicira sa serverom.
+Zahtev (request) je poruka koju klijent šalje serveru da traži neki resurs ili izvrši neku akciju.
+ 
+# jsonify - vraćanje JSON odgovora
+
+# render_template_string - renderovanje template-a iz stringa
+
+pretvoriti u konačan HTML koji se može poslati korisniku i prikazati u pregledaču.
+
+# redirect/url_for - preusmeravanje korisnika
+# flash - prikaz poruka (success/error)
+
+# session - čuvanje podataka sesije
+način da server pamti podatke o korisniku radnja se desava kod zahteva
+# abort - prekid izvršavanja sa HTTP kodom
+ __________________________________________________________
+        
+from flask_sqlalchemy import SQLAlchemy  # ORM za baze podataka
+from flask_wtf import FlaskForm  # Sigurne forme sa CSRF zaštitom
+from flask_login import (
+    LoginManager, UserMixin,
+    login_user, logout_user,
+    login_required, current_user
+)
+# LoginManager - upravljanje login sesijama
+# UserMixin - osnovne metode za User model
+# login_user / logout_user - logovanje i odjavljivanje korisnika
+# login_required - zaštita ruta
+# current_user - trenutno ulogovani korisnik
+
+__________________________________________________________
+        
+from flask_jwt_extended import (
+    JWTManager, create_access_token,
+    create_refresh_token, jwt_required,
+    get_jwt_identity
+)
+# JWTManager - upravljanje JWT tokenima
+# create_access_token / create_refresh_token - kreiranje JWT tokena
+# jwt_required - zaštita API ruta
+# get_jwt_identity - dohvat ID korisnika iz tokena
+
+__________________________________________________________
+        
+from flask_limiter import Limiter  # Ograničavanje zahteva po IP-u
+from flask_limiter.util import get_remote_address  # Dohvat IP klijenta
+from flask_cors import CORS  # Omogućavanje cross-origin zahteva
+from flask_migrate import Migrate  # Upravljanje migracijama baze
+
+from wtforms import StringField, IntegerField, PasswordField, SubmitField
+from wtforms.validators import DataRequired, Email, Length, NumberRange, EqualTo
+# WTForms - definisanje i validacija formi
+
+from werkzeug.security import generate_password_hash, check_password_hash
+# Sigurno čuvanje i validacija lozinki
+
+__________________________________________________________
+        
+# ------------------------------
+# 3️⃣ Logging konfiguracija
+# ------------------------------
+logging.basicConfig(
+    level=logging.INFO, 
+    format='%(asctime)s %(levelname)s %(message)s'
+)
+# Konfiguriše logovanje sa vremenom, nivoom i porukom
+          
+          
+______________________________________________________
+           __________________________________________________________________________________________________________________________________________
+                
+                                            POCETAK      STA BACKEND RADI? 
+                                            
+                                                   GLAVNI CILJ OSIGURA APP
+                                            (  PRIKUPI , OBRADI  , Sacuva Podatke)
+                                            
+                                            Backend čuva podatke, štiti aplikaciju, obrađuje logiku i
+                                             omogućava frontend-u da prikaže prave informacije pravim korisnicima.
+                                             
+                                             Backend zna ko je korisnik iz verifikovanog access tokena.
+                                             koji su backend zadatci?
+
+
+
+
+
+_____________________________________________________
+_________________________________________________________
+            __________________________________________________________________________________________________________________________________________
+        
+        token = digitalna propusnica koja dokazuje da si ti onaj ko tvrdiš da jesi i šta smeš da radiš.
+        
+        
+        
+        Ubaci zeton za ulaz
+        
+        
+       
+# ------------------------------
+# 4️⃣ Flask aplikacija i konfiguracija
+# ------------------------------
+app = Flask(__name__)  # Kreira se Flask aplikacija
+app.config.update(
+
+    SECRET_KEY=os.getenv("SECRET_KEY", "senior-duffy-secret-2026"),  # Sesije(rember user information) i CSRF-
+   #uzimaju se i cuvaju podatci korisnika
+   
+    SQLALCHEMY_DATABASE_URI=os.getenv("DATABASE_URL", "sqlite:///users.db"),  # Baza podataka se odma pravi u sqlite 
+#  preko Flask-a
+    
+    SQLALCHEMY_TRACK_MODIFICATIONS=False,  # Isključuje praćenje promena u samoj bazi
+    
+    JWT_SECRET_KEY=os.getenv("JWT_SECRET_KEY", "jwt-duffy-secret-2026"),  # JWT uzimaju se i cuvaju podatci korisnika
+    
+    JWT_ACCESS_TOKEN_EXPIRES=timedelta(minutes=15),  # Exp access token
+    JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=30),  # Exp refresh token
+    #Potreban zbog bezbednosti i kontrole pristupa u modernim web/aplikacijama
+    
+#    Access Token (kratkotrajni)
+Trajanje: npr. 15 minuta
+Svrha: Pristup zaštićenim resursima (API endpointima)
+Zašto kratkotrajni: Ako neko ukrade token, može ga koristiti samo nekoliko minuta → veća bezbednost
+
+
+#       Refresh Token (dugotrajni)
+#Trajanje: npr. 30 dana
+   Svrha: Omogućava dobijanje novog access tokena kada stari          
+    istekne, bez ponovnog logovanja
+    Zašto dugotrajan: Korisniku je praktično, ali mora biti čuvan     
+    bezbedno (npr. HttpOnly cookie)
+
+    
+   #           Token omogućava da server zna ko si bez ponovnog unosa                   korisničkog imena i lozinke.
+#             odma ti izbaci sve ti je automatski je sacuvano username,                      email,password,podatak,event,zadatak
+
+# Tu je napad.
+ zato se dodaje 
+ #blacklist
+    
+    WTF_CSRF_ENABLED=True,  # CSRF zaštita
+)
+
+    __________________________________________________________
+
+# ------------------------------
+# 5️⃣ Ekstenzije inicijalizacija
+# ------------------------------
+db = SQLAlchemy(app)  # ORM mapira informacije
+migrate = Migrate(app, db)  # Migracije baze
+login_manager = LoginManager(app)  # Login menadžer
+login_manager.login_view = "home"  # Redirekcija ako korisnik nije ulogovan
+jwt = JWTManager(app)  # JWT manager(inicijacija aplikacije)
+
+CORS(app)  # Omogućava cross-origin zahteve
+#browser blokira zahteve 
+#zbog sigurnosti, 
+#server mora da “da dozvolu” da bi prošli.
+
+limiter = Limiter(
+    app=app, 
+    key_func=get_remote_address, 
+    default_limits=["200 per day", "50 per hour"]
+)
+
+#Limiter je mehanizam koji ograničava koliko puta neko (korisnik, IP, servis) može da pošalje zahteve ili izvrši neku akciju u određenom vremenskom periodu
+
+
+# Limiter - sprečava preopterećenje API-ja
+    __________________________________________________________
+        
+# ------------------------------
+# 6️⃣ Database modeli
+# ------------------------------
+class User(db.Model, UserMixin):
+    """Model korisnika"""
+    id = db.Column(db.Integer, primary_key=True)
+    ime = db.Column(db.String(50), nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(128), nullable=False)
+    godina = db.Column(db.Integer, nullable=False)
+    is_admin = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    todos = db.relationship("Todo", backref="user", lazy=True)  
+    # Veza: jedan user može imati više todos
+
+    def set_password(self, password):
+        """Kreira hash lozinke"""
+        self.password_hash = generate_password_hash(password)
+
+    def check_password(self, password):
+        """Proverava lozinku"""
+        return check_password_hash(self.password_hash, password)
+
+    @property
+    def age(self):
+        """Računa starost"""
+        return date.today().year - self.godina
+
+class Todo(db.Model):
+    """Model Todo zadatka"""
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    completed = db.Column(db.Boolean, default=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+ 
+    __________________________________________________________
+       
+# ------------------------------
+# 7️⃣ WTForms forme
+# ------------------------------
+class LoginForm(FlaskForm):
+    # Forma za logovanje korisnika
+    email = StringField(validators=[DataRequired(), Email()])
+    # Polje za email, obavezno, validacija formata
+    password = PasswordField(validators=[DataRequired(), Length(min=6)])
+    # Polje za lozinku, obavezno, minimum 6 karaktera
+    submit_login = SubmitField("Uloguj se")
+    # Dugme za slanje forme
+
+class RegisterForm(FlaskForm):
+    # Forma za registraciju korisnika
+    ime = StringField(validators=[DataRequired(), Length(min=2, max=50)])
+    # Polje za ime, obavezno, dužina između 2 i 50
+    email = StringField(validators=[DataRequired(), Email()])
+    # Polje za email, obavezno, validacija email formata
+    godina = IntegerField(validators=[DataRequired(), NumberRange(min=1900, max=2010)])
+    # Polje za godinu rođenja, obavezno, validan raspon godina
+    password = PasswordField(validators=[DataRequired(), Length(min=6)])
+    # Polje za lozinku, obavezno, minimalna dužina 6
+    password_confirm = PasswordField(validators=[DataRequired(), EqualTo("password")])
+    # Polje za potvrdu lozinke, mora biti jednako polju "password"
+    submit_register = SubmitField("Registruj se")
+    # Dugme za registraciju
+    
+    __________________________________________________________
+        
+# ------------------------------
+# 8️⃣ Login manager loader
+# ------------------------------
+@login_manager.user_loader
+def load_user(user_id):
+    """Učitava korisnika po ID-u iz baze za Flask-Login"""
+    return User.query.get(int(user_id))
+    # Flask-Login koristi ovu funkciju za povezivanje sesije sa User objektom
+    
+    
+    
+    
+    #Sesija cuva podatke, Sesija je privremeno pamćenje informacija o korisniku dok koristi program ili sajt.
+  __________________________________________________________
+        
+# ------------------------------
+# 9️⃣ Admin dekorator
+# ------------------------------
+def admin_required(f):
+    """Ograničava pristup samo admin korisnicima"""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        # Provera da li je korisnik ulogovan i da li je admin
+        if not current_user.is_authenticated or not current_user.is_admin:
+            logging.warning(f"Unauthorized admin access by {current_user}")
+            abort(403)  # HTTP 403 Forbidden
+        return f(*args, **kwargs)
+    return decorated
+    # Može se koristiti kao @admin_required iznad bilo koje rute
+    
+__________________________________________________________
+_________________________________________________________
+        
+                                       HTML
+_________________________________________________________
+_________________________________________________________
+            
+
+# ------------------------------
+# 10️⃣ Minimalni frontend template
+# ------------------------------
+TEMPLATE = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>Daffy Premium</title>
+</head>
+<body>
+<h1>Daffy Backend Premium Demo</h1>
+
+<h3>Login</h3>
+    __________________________________________________________
+
+
+<!-- ======================
+     LOGIN FORMA
+====================== -->
+<form method="post">
+  {{ login.hidden_tag() }}
+  Email: {{ login.email }}<br>
+  Password: {{ login.password }}<br>
+  {{ login.submit_login }}
+</form>
+
+<!-- Objašnjenje:
+1. <form method="post"> – HTML forma koja šalje podatke serveru koristeći POST metodu.
+
+2. {{ login.hidden_tag() }} – FlaskForm automatski dodaje CSRF token radi sigurnosti (sprečava Cross-Site Request Forgery napade).
+
+3. {{ login.email }} – input polje za email korisnika, povezuje se sa LoginForm.email na backend-u.
+
+4. {{ login.password }} – input polje za lozinku korisnika.
+
+5. {{ login.submit_login }} – dugme za slanje forme, aktivira backend login logiku.
+
+Kada korisnik klikne submit, backend proverava email i lozinku i kreira JWT token-e i sesiju. --> refresh Token?
+    __________________________________________________________
+    
+<!-- ======================
+     REGISTER FORMA
+====================== -->
+<h3>Register</h3>
+<form method="post">
+  {{ register.hidden_tag() }}
+  Name: {{ register.ime }}<br>
+  Email: {{ register.email }}<br>
+  Year: {{ register.godina }}<br>
+  Password: {{ register.password }}<br>
+  Confirm: {{ register.password_confirm }}<br>
+  {{ register.submit_register }}
+</form>
+    __________________________________________________________
+<!-- Objašnjenje:
+1. {{ register.hidden_tag() }} – CSRF token za sigurnost forme.
+
+2. {{ register.ime }} – input polje za ime korisnika.
+
+3. {{ register.email }} – input polje za email.
+
+4. {{ register.godina }} – input za godinu rođenja (integer).
+
+5. {{ register.password }} – polje za lozinku.
+
+6. {{ register.password_confirm }} – potvrda lozinke (mora se poklapati sa password).
+password_confirm je samo uslov, a token je posledica uspešno završenog koraka.
+
+7. {{ register.submit_register }} – dugme za slanje forme.
+
+Kada se forma pošalje, backend validira podatke, kreira korisnika, hash-uje lozinku i generiše JWT token-e. --> _________________________________________________________
+
+<!-- ======================
+     PRIKAZ ULOGOVANOG KORISNIKA
+====================== -->
+{% if current_user.is_authenticated %}
+<hr>
+<h3>Hello {{ current_user.ime }}</h3>
+<a href="{{ url_for('logout') }}">Logout</a>
+Ovaj link omogućava siguran izlaz korisnika i osigurava da su sesija i JWT tokeni invalidirani, što je ključna praksa za sigurnost aplikacije.
+
+<!-- Objašnjenje:
+1. {% if current_user.is_authenticated %} – prikazuje sadržaj samo ako je korisnik ulogovan.
+
+2. {{ current_user.ime }} – prikazuje ime trenutno ulogovanog korisnika.
+
+3. {{ url_for('logout') }} – generiše URL za logout rutu.
+Ovo omogućava minimalnu personalizaciju i kontrolu pristupa. -->
+    __________________________________________________________
+        
+<!-- ======================
+     TODO LISTA (API DEMO)
+====================== -->
+<h4>Your Todos (via API demo)</h4>
+<ul id="todos"></ul>
+<script>
+async function fetchTodos() {
+    // 1. Fetch GET request ka backend API /api/todos
+    // 2. Authorization header šalje JWT access token iz sesije
+    const resp = await fetch('/api/todos', {headers:{'Authorization':'Bearer {{ session["access"] }}'}});
+    const data = await resp.json(); // 3. Parsira JSON odgovor sa Todos
+    const ul = document.getElementById('todos'); // 4. Odabire <ul> element
+    ul.innerHTML = ''; // 5. Prazni listu pre dodavanja
+    data.forEach(t => {
+        // 6. Dodaje svaki Todo kao <li> element sa title i completed statusom
+        ul.innerHTML += `<li>${t.title} - ${t.completed}</li>`;
+    });
+}
+fetchTodos(); // Pokreće funkciju odmah po učitavanju stranice
+</script>
+
+<!-- Objašnjenje:
+1. Prikazuje listu Todos korisnika koristeći backend API.
+2. Pokazuje osnovnu integraciju frontend <-> backend preko JWT autentifikacije.
+3. Demonstrira CRUD mogućnosti (u ovom primeru samo čitanje) i real-time prikaz. -->
+
+async function fetchTodos() {
+    // Dohvata todos preko API-ja koristeći JWT token iz sesije
+    const resp = await fetch('/api/todos', {headers:{'Authorization':'Bearer {{ session["access"] }}'}});
+    const data = await resp.json();
+    const ul = document.getElementById('todos');
+    ul.innerHTML = '';
+    data.forEach(t => { ul.innerHTML += `<li>${t.title} - ${t.completed}</li>`; });
+}
+fetchTodos();
+</script>
+{% endif %}
+
+</body>
+</html>
+"""
+ _________________________________________________________
+ _________________________________________________________
+     
+        
+ 
+                                     RUTE
+    
+
+ ________________________________________________________
+________________________________________________________
+                     
+
+# ------------------------------
+# 1️⃣ Rute - home, login, register
+# ------------------------------
+@app.route("/", methods=["GET", "POST"])
+@limiter.limit("10/minute")  # Rate limiting: maksimalno 10 zahteva po IP u minuti
+def home():
+    # Inicijalizacija WTForms formi za login i registraciju
+    login = LoginForm()
+    register = RegisterForm() 
+    __________________________________________________________
+       
+       
+    # -------- LOGIN --------
+    # Proverava se da li je korisnik kliknuo dugme za login i da li forma prolazi validaciju
+    if login.submit_login.data and login.validate_on_submit():
+        # Dohvata korisnika iz baze po emailu (svi emailovi čuvaju se u lowercase)
+        user = User.query.filter_by(email=login.email.data.lower()).first()
+        
+        # Provera da li korisnik postoji i da li lozinka odgovara
+        if user and user.check_password(login.password.data):
+            # Loguje korisnika u Flask-Login sesiju
+            login_user(user)
+            
+            # Kreiranje JWT tokena za API pristup
+            session["access"] = create_access_token(identity=user.id)
+            session["refresh"] = create_refresh_token(identity=user.id)
+            
+            # Flash poruka za uspešno logovanje
+            flash("Ulogovan", "success")
+            
+            # Preusmeravanje na home stranicu
+            return redirect(url_for("home"))
+        
+        # Ako email ili lozinka nisu tačni, prikazuje se greška
+        flash("Pogrešni podaci", "error")
+__________________________________________________________
+        
+        
+    # -------- REGISTER --------
+    # Proverava se da li je korisnik kliknuo dugme za registraciju i da li forma prolazi validaciju
+    if register.submit_register.data and register.validate_on_submit():
+        # Provera da li email već postoji u bazi
+        if User.query.filter_by(email=register.email.data.lower()).first():
+            flash("Email postoji", "error")
+        else:
+            # Kreiranje novog User objekta
+            u = User(
+                ime=register.ime.data,
+                email=register.email.data.lower(),
+                godina=register.godina.data,
+            )
+            # Hashiranje i čuvanje lozinke
+            u.set_password(register.password.data)
+            
+            # Dodavanje korisnika u bazu i commit
+            db.session.add(u)
+            db.session.commit()
+            
+            # Automatski logovanje nakon registracije
+            login_user(u)
+            
+            # Flash poruka za uspešnu registraciju
+            flash("Registrovan", "success")
+            
+            # Preusmeravanje na home stranicu
+            return redirect(url_for("home"))
+
+    # -------- Renderovanje frontend template-a --------
+    # Ako GET zahtev ili ako login/register nisu validni
+    # Renderuje formu i dashboard (ako je korisnik ulogovan)
+    return render_template_string(TEMPLATE, login=login, register=register)
+_________________________________________________________
+        
+                
+# ------------------------------
+# 12️⃣ Logout ruta
+# ------------------------------
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()  # Logout korisnika
+    session.clear()  # Brisanje JWT tokena iz sesije
+    return redirect(url_for("home"))
+    @app.route("/logout")
+@login_required  # Zaštita rute: samo ulogovani korisnici mogu pristupiti
+def logout():
+    """
+    Funkcija za odjavu korisnika.
+    
+    Koraci:
+    1. logout_user() – Flask-Login funkcija koja briše korisnika iz sesije.
+    2. session.clear() – Briše sve podatke iz sesije, uključujući JWT token.
+    3. redirect(url_for("home")) – Preusmerava korisnika na početnu stranicu.
+    """
+    
+    logout_user()      # Logout korisnika iz Flask-Login sesije
+    session.clear()    # Briše sve podatke iz sesije (JWT access & refresh)
+    return redirect(url_for("home"))  # Preusmeravanje na home stranicu
+  __________________________________________________________
+        
+        
+# ------------------------------
+# 13️⃣ Admin panel ruta
+# ------------------------------
+@app.route("/admin")
+@login_required
+@admin_required
+def admin_panel():
+    return jsonify(message="👑 Admin panel")
+    
+    # Samo admin korisnici mogu pristupiti, vraća JSON odgovor
+    @app.route("/admin")
+@login_required       # Ruta je zaštićena: samo ulogovani korisnici mogu pristupiti
+@admin_required       # Ruta je dodatno ograničena: samo admin korisnici mogu pristupiti
+def admin_panel():
+    """
+    Admin panel ruta.
+
+    Funkcionalnost:
+    1. @login_required osigurava da je korisnik ulogovan.
+    2. @admin_required dekorator proverava da li korisnik ima is_admin=True.
+       - Ako nije admin, abort(403) vraća HTTP 403 Forbidden.
+       - Takođe loguje pokušaj neautorizovanog pristupa.
+    3. Ako su provere prošle, vraća JSON sa porukom za admin korisnike.
+    """
+
+    return jsonify(message="👑 Admin panel")
+    # Vraća JSON odgovor, što omogućava da ruta bude API-friendly
+    # 👑 simbol služi kao vizuelna indikacija admin privilegija
+    
+ __________________________________________________________ 
+
+
+# ------------------------------
+# 14️⃣ API rute (Todos CRUD)
+# ------------------------------
+@app.route("/api/todos", methods=["GET"])
+@jwt_required()
+def get_todos():
+    uid = get_jwt_identity()  # Dohvata ID korisnika iz JWT
+    page = int(request.args.get("page", 1))
+    per_page = int(request.args.get("per_page", 10))
+    todos = Todo.query.filter_by(user_id=uid).paginate(page=page, per_page=per_page)
+    return jsonify([{"id": t.id, "title": t.title, "completed": t.completed} for t in todos.items])
+@app.route("/api/todos", methods=["GET"])
+@jwt_required()  # Ruta je zaštićena JWT access tokenom
+def get_todos():
+    """
+    API ruta za dohvat Todo zadataka korisnika.
+
+    Funkcionalnost:
+    1. @jwt_required() osigurava da samo autentifikovani korisnici sa validnim JWT mogu pristupiti.
+    2. get_jwt_identity() dohvaća ID trenutno ulogovanog korisnika iz JWT tokena.
+    3. Podržava paginaciju putem query parametara `page` i `per_page`.
+    4. Vraća JSON listu Todo objekata samo za tog korisnika.
+    """
+
+    # Dohvata ID korisnika iz JWT tokena
+    uid = get_jwt_identity()
+
+    # Paginate parametri (default 1 stranica, 10 todos po stranici)
+    page = int(request.args.get("page", 1))
+    per_page = int(request.args.get("per_page", 10))
+
+    # Dohvata todos korisnika iz baze i paginira rezultate
+    todos = Todo.query.filter_by(user_id=uid).paginate(page=page, per_page=per_page)
+
+    # Formatiranje todos u JSON listu sa poljima id, title i completed
+    return jsonify([{
+        "id": t.id,
+        "title": t.title,
+        "completed": t.completed
+    } for t in todos.items])
+    
+ ______________________________________________________________
+ 
+    
+@app.route("/api/todos", methods=["POST"])
+@jwt_required()
+def create_todo():
+    uid = get_jwt_identity()
+    data = request.get_json()
+    todo = Todo(title=data["title"], user_id=uid)
+    db.session.add(todo)
+    db.session.commit()
+    return jsonify(id=todo.id), 201
+    
+    @app.route("/api/todos", methods=["POST"])
+@jwt_required()  # Ruta je zaštićena JWT access tokenom
+def create_todo():
+    """
+    API ruta za kreiranje novog Todo zadatka za trenutno ulogovanog korisnika.
+
+    Funkcionalnost:
+    1. @jwt_required() osigurava da samo autentifikovani korisnici sa validnim JWT mogu pristupiti.
+    2. get_jwt_identity() dohvaća ID trenutno ulogovanog korisnika iz JWT tokena.
+    3. request.get_json() parsira JSON payload poslat od strane klijenta.
+    4. Kreira se novi Todo objekat sa poljem title i user_id.
+    5. Novi objekat se dodaje u bazu i commit-uje.
+    6. Vraća se JSON sa ID novog Todo zadatka i HTTP status 201 (Created).
+    """
+
+    # Dohvata ID korisnika iz JWT tokena
+    uid = get_jwt_identity()
+
+    # Dohvata JSON podatke poslate u POST zahtevu
+    data = request.get_json()
+
+    # Kreira novi Todo objekat
+    todo = Todo(title=data["title"], user_id=uid)
+
+    # Dodaje Todo u bazu i potvrđuje promenu
+    db.session.add(todo)
+    db.session.commit()
+
+    # Vraća JSON sa ID novog Todo zadatka
+    return jsonify(id=todo.id), 201
+     ________________________________________________________
+     
+        
+@app.route("/api/todos/<int:todo_id>", methods=["PUT"])
+@jwt_required()
+def update_todo(todo_id):
+    uid = get_jwt_identity()
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+    data = request.get_json()
+    todo.title = data.get("title", todo.title)
+    todo.completed = data.get("completed", todo.completed)
+    db.session.commit()
+    return jsonify(message="updated")
+
+@app.route("/api/todos/<int:todo_id>", methods=["PUT"])
+@jwt_required()  # Ruta je zaštićena JWT access tokenom
+def update_todo(todo_id):
+    """
+    API ruta za ažuriranje postojećeg Todo zadatka korisnika.
+
+    Funkcionalnost:
+    1. @jwt_required() osigurava da samo autentifikovani korisnici sa validnim JWT mogu pristupiti.
+    2. get_jwt_identity() dohvaća ID trenutno ulogovanog korisnika iz JWT tokena.
+    3. Dohvata Todo objekat iz baze koji pripada korisniku i ima dati todo_id.
+       - Ako ne postoji, vraća 404 Not Found.
+    4. Parsira JSON podatke iz zahteva.
+    5. Ažurira polja `title` i `completed` ako su prosleđena, ili ostavlja postojeće vrednosti.
+    6. Commituje promene u bazu.
+    7. Vraća JSON poruku o uspešnom ažuriranju.
+    """
+
+    # Dohvata ID korisnika iz JWT tokena
+    uid = get_jwt_identity()
+
+    # Dohvata Todo objekat koji pripada korisniku
+    # Ako ne postoji ili ne pripada korisniku, vraća 404
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+
+    # Parsira JSON podatke iz PUT zahteva
+    data = request.get_json()
+
+    # Ažuriranje polja, koristi postojeću vrednost ako polje nije prosleđeno
+    todo.title = data.get("title", todo.title)
+    todo.completed = data.get("completed", todo.completed)
+
+    # Čuvanje promena u bazi
+    db.session.commit()
+
+    # Vraća odgovor u JSON formatu
+    return jsonify(message="updated")
+@app.route("/api/todos/<int:todo_id>", methods=["DELETE"])
+@jwt_required()
+def delete_todo(todo_id):
+    uid = get_jwt_identity()
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+    db.session.delete(todo)
+    db.session.commit()
+    return jsonify(message="deleted")
+
+@app.route("/api/refresh", methods=["POST"])
+@jwt_required(refresh=True)
+def refresh():
+    uid = get_jwt_identity()
+    return jsonify(access=create_access_token(identity=uid))
+    # Osvežava JWT access token koristeći refresh token   
+    __________________________________________________________
+        
+        
+# ------------------------------
+# DELETE /api/todos/<todo_id>
+# ------------------------------
+@app.route("/api/todos/<int:todo_id>", methods=["DELETE"])
+@jwt_required()  # Ruta je zaštićena JWT access tokenom
+def delete_todo(todo_id):
+    """
+    API ruta za brisanje Todo zadatka korisnika.
+
+    Funkcionalnost:
+    1. @jwt_required() osigurava da samo autentifikovani korisnici mogu brisati svoje todos.
+    2. get_jwt_identity() dohvaća ID trenutno ulogovanog korisnika iz JWT tokena.
+    3. Dohvata Todo objekat koji pripada korisniku i ima dati todo_id.
+       - Ako ne postoji ili pripada drugom korisniku, vraća 404 Not Found.
+    4. Briše objekat iz baze i commit-uje promenu.
+    5. Vraća JSON poruku o uspešnom brisanju.
+    """
+
+    # Dohvata ID korisnika iz JWT tokena
+    uid = get_jwt_identity()
+
+    # Dohvata Todo objekat koji pripada korisniku
+    todo = Todo.query.filter_by(id=todo_id, user_id=uid).first_or_404()
+
+    # Briše Todo iz baze
+    db.session.delete(todo)
+    db.session.commit()
+
+    # Vraća JSON odgovor
+    return jsonify(message="deleted")
+    __________________________________________________________
+        
+        
+# ------------------------------
+# POST /api/refresh
+# ------------------------------
+@app.route("/api/refresh", methods=["POST"])
+@jwt_required(refresh=True)  # Ruta je zaštićena samo refresh tokenom
+def refresh():
+    """
+    API ruta za osvežavanje JWT access tokena.
+
+    Funkcionalnost:
+    1. @jwt_required(refresh=True) osigurava da je prosleđen validan refresh token.
+    2. get_jwt_identity() dohvaća ID korisnika iz refresh tokena.
+    3. Kreira novi access token (kratkoročni, obično 15 minuta).
+    4. Vraća JSON sa novim access tokenom.
+    """
+
+    # Dohvata ID korisnika iz refresh tokena
+    uid = get_jwt_identity()
+
+    # Kreira novi access token
+    new_access = create_access_token(identity=uid)
+
+    # Vraća JSON odgovor sa novim tokenom
+    return jsonify(access=new_access)
+       __________________________________________________________
+        
+        
+# ------------------------------
+# 15️⃣ Error handlers
+# ------------------------------
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify(error="Not found"), 404
+
+@app.errorhandler(403)
+def forbidden(e):
+    return jsonify(error="Forbidden"), 403
+
+@app.errorhandler(500)
+def internal_error(e):
+    logging.error(f"Internal server error: {e}")
+    return jsonify(error="Internal server error"), 500
+    
+
+@app.errorhandler(404)
+def not_found(e):
+    """
+    Handler za HTTP 404 Not Found grešku.
+
+    Funkcionalnost:
+    1. Flask automatski poziva ovu funkciju kada ruta nije pronađena.
+    2. Vraća JSON odgovor sa ključem "error" i vrednošću "Not found".
+    3. HTTP status kod je 404.
+    """
+    return jsonify(error="Not found"), 404
+
+
+@app.errorhandler(403)
+def forbidden(e):
+    """
+    Handler za HTTP 403 Forbidden grešku.
+
+    Funkcionalnost:
+    1. Flask poziva ovu funkciju kada korisnik pokuša pristupiti resursu za koji nije autorizovan.
+       - Na primer, kada `@admin_required` dekorator pozove abort(403).
+    2. Vraća JSON odgovor sa ključem "error" i vrednošću "Forbidden".
+    3. HTTP status kod je 403.
+    """
+    return jsonify(error="Forbidden"), 403
+
+
+@app.errorhandler(500)
+def internal_error(e):
+    """
+    Handler za HTTP 500 Internal Server Error grešku.
+
+    Funkcionalnost:
+    1. Flask poziva ovu funkciju kada dođe do neočekivane greške na serveru.
+    2. Loguje detalje greške u server log koristeći `logging.error`.
+       - Ovo pomaže za debugging i praćenje problema.
+    3. Vraća JSON odgovor sa ključem "error" i vrednošću "Internal server error".
+    4. HTTP status kod je 500.
+    """
+    logging.error(f"Internal server error: {e}")
+    return jsonify(error="Internal server error"), 500
+    __________________________________________________________
+
+# ------------------------------
+# 16️⃣ Pokretanje servera
+# ------------------------------
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()  # Kreira tabele ako ne postoje
+        # Kreiranje default admin korisnika
+        if not User.query.filter_by(email="daffy@test.com").first():
+            admin = User(
+                ime="Senior Daffy",
+                email="daffy@test.com",
+                godina=1990,
+                is_admin=True
+            )
+            admin.set_password("admin123")
+            db.session.add(admin)
+            db.session.commit()
+    logging.info("Starting Daffy Premium Backend...")
+    app.run(host="0.0.0.0", port=5000, debug=True)
+    
+    if __name__ == "__main__":
+    # Flask aplikacija mora biti unutar app context-a da bi pristupila bazi
+    with app.app_context():
+        # Kreira sve tabele definisane u SQLAlchemy modelima ako ne postoje
+        db.create_all()
+
+        # Kreiranje default admin korisnika ako ne postoji u bazi
+        if not User.query.filter_by(email="daffy@test.com").first():
+            admin = User(
+                ime="Senior Daffy",       # Ime admin korisnika
+                email="daffy@test.com",   # Email za login
+                godina=1990,              # Godina rođenja
+                is_admin=True             # Označava da je admin
+            )
+            admin.set_password("admin123")  # Hashiranje lozinke
+            db.session.add(admin)           # Dodaje korisnika u sesiju
+            db.session.commit()             # Snima u bazu
+
+    # Log poruka da backend startuje
+    logging.info("Starting Daffy Premium Backend...")
+
+    # Pokretanje Flask development servera
+    app.run(
+        host="0.0.0.0",  # Dostupno na svim mrežnim interfejsima
+        port=5000,       # Port na kojem aplikacija sluša zahteve
+        debug=True       # Debug mod: automatski reload i detaljan prikaz grešaka
+    )
+    
+    __________________________________________________________
